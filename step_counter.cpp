@@ -5,11 +5,118 @@
 #include <iomanip>
 #include <sstream>
 #include <vector>
+#include <map>
 #include <algorithm>
 #include <cstdlib>
+#include <cctype>
 
-// データファイルのパス（同じディレクトリに steps.txt を置く想定）
+#if defined(__has_include)
+#if __cplusplus >= 201703L && __has_include(<filesystem>)
+#include <filesystem>
+namespace fs = std::filesystem;
+#define STEP_COUNTER_HAS_FILESYSTEM 1
+#elif __cplusplus >= 201402L && __has_include(<experimental/filesystem>)
+#include <experimental/filesystem>
+namespace fs = std::experimental::filesystem;
+#define STEP_COUNTER_HAS_FILESYSTEM 1
+#endif
+#endif
+
+#ifndef STEP_COUNTER_HAS_FILESYSTEM
+#include <dirent.h>
+#include <sys/stat.h>
+
+namespace fs {
+    class path {
+    public:
+        path() {}
+        path(const std::string& value) : value_(value) {}
+
+        std::string string() const { return value_; }
+        path filename() const {
+            std::string::size_type pos = value_.find_last_of("/");
+            return path(pos == std::string::npos ? value_ : value_.substr(pos + 1));
+        }
+        bool operator<(const path& other) const { return value_ < other.value_; }
+    private:
+        std::string value_;
+    };
+
+    inline bool exists(const std::string& value) {
+        struct stat st;
+        return ::stat(value.c_str(), &st) == 0;
+    }
+
+    inline bool is_directory(const std::string& value) {
+        struct stat st;
+        return ::stat(value.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    }
+
+    class directory_entry {
+    public:
+        explicit directory_entry(const path& p) : path_(p) {}
+        path path() const { return path_; }
+        bool is_regular_file() const {
+            struct stat st;
+            return ::stat(path_.string().c_str(), &st) == 0 && S_ISREG(st.st_mode);
+        }
+    private:
+        fs::path path_;
+    };
+
+    class directory_iterator {
+    public:
+        directory_iterator() : dir_(nullptr) {}
+        explicit directory_iterator(const std::string& directory)
+            : dir_(::opendir(directory.c_str())) {
+            advance(directory);
+        }
+
+        ~directory_iterator() {
+            if (dir_) ::closedir(dir_);
+        }
+
+        directory_entry operator*() const {
+            return directory_entry(path(full_path_));
+        }
+
+        directory_iterator& operator++() {
+            advance(directory_);
+            return *this;
+        }
+
+        bool operator!=(const directory_iterator& other) const {
+            return dir_ != other.dir_;
+        }
+
+    private:
+        void advance(const std::string& directory) {
+            directory_ = directory;
+            if (!dir_) {
+                full_path_.clear();
+                return;
+            }
+            while (dirent* entry = ::readdir(dir_)) {
+                if (std::string(entry->d_name) == "." || std::string(entry->d_name) == "..") continue;
+                full_path_ = directory_ + "/" + entry->d_name;
+                struct stat st;
+                if (::stat(full_path_.c_str(), &st) == 0 && S_ISREG(st.st_mode)) return;
+            }
+            ::closedir(dir_);
+            dir_ = nullptr;
+            full_path_.clear();
+        }
+
+        DIR* dir_;
+        std::string directory_;
+        std::string full_path_;
+    };
+}
+#endif
+
+// データファイルとアーカイブディレクトリのパス
 const std::string DATA_FILE = "steps.txt";
+const std::string ARCHIVE_DIR = "archive";
 
 // 今日の日付を YYYY-MM-DD 形式で返す
 std::string getToday() {
@@ -20,23 +127,66 @@ std::string getToday() {
     return oss.str();
 }
 
-// ファイルから全レコードを読み込む
-std::vector<std::pair<std::string, int>> loadRecords() {
+// ファイル名 steps_YYYY-MM-DD.txt から YYYY-MM-DD を抽出（形式不一致なら空文字）
+std::string extractDateFromFilename(const std::string& filename) {
+    const std::string prefix = "steps_";
+    const std::string suffix = ".txt";
+    if (filename.size() != prefix.size() + 10 + suffix.size()) return "";
+    if (filename.rfind(prefix, 0) != 0) return "";
+    if (filename.substr(filename.size() - suffix.size()) != suffix) return "";
+
+    std::string date = filename.substr(prefix.size(), 10);
+    // 簡易チェック: YYYY-MM-DD
+    if (date[4] != '-' || date[7] != '-') return "";
+    for (size_t i = 0; i < date.size(); ++i) {
+        if (i == 4 || i == 7) continue;
+        if (!std::isdigit(static_cast<unsigned char>(date[i]))) return "";
+    }
+    return date;
+}
+
+// 1つのテキストファイルから (date, steps) レコードを読み込む
+// fallback_date が指定されている場合、ファイル内に日付がなければそれを使う
+std::vector<std::pair<std::string, int>> loadRecordsFromFile(
+    const std::string& filepath,
+    const std::string& fallback_date = ""
+) {
     std::vector<std::pair<std::string, int>> records;
-    std::ifstream ifs(DATA_FILE);
+    std::ifstream ifs(filepath);
     if (!ifs) return records;
 
     std::string line;
     while (std::getline(ifs, line)) {
         if (line.empty() || line[0] == '#') continue;
         std::istringstream iss(line);
-        std::string date;
-        int steps;
-        if (iss >> date >> steps) {
-            records.emplace_back(date, steps);
+        std::string first_token;
+        if (!(iss >> first_token)) continue;
+
+        std::string second_token;
+        if (iss >> second_token) {
+            // "YYYY-MM-DD steps" 形式
+            try {
+                int steps = std::stoi(second_token);
+                records.emplace_back(first_token, steps);
+            } catch (...) {
+                // 不正行はスキップ
+            }
+        } else if (!fallback_date.empty()) {
+            // "steps" のみの形式（iCloud出力が数字だけの場合など）
+            try {
+                int steps = std::stoi(first_token);
+                records.emplace_back(fallback_date, steps);
+            } catch (...) {
+                // 不正行はスキップ
+            }
         }
     }
     return records;
+}
+
+// 累積データファイル (steps.txt) を読み込む
+std::vector<std::pair<std::string, int>> loadRecords() {
+    return loadRecordsFromFile(DATA_FILE);
 }
 
 // レコードをファイルに保存（ヘッダー付き）
@@ -45,6 +195,46 @@ void saveRecords(const std::vector<std::pair<std::string, int>>& records) {
     ofs << "# date steps\n";
     for (const auto& r : records) {
         ofs << r.first << " " << r.second << "\n";
+    }
+}
+
+// archive フォルダ内の steps_YYYY-MM-DD.txt を統合して steps.txt を更新
+void syncArchive(bool quiet = false) {
+    std::map<std::string, int> merged;
+
+    // 既存の steps.txt をベースにする
+    for (const auto& r : loadRecords()) {
+        merged[r.first] = r.second;
+    }
+
+    if (fs::exists(ARCHIVE_DIR) && fs::is_directory(ARCHIVE_DIR)) {
+        std::vector<fs::path> files;
+        for (const auto& entry : fs::directory_iterator(ARCHIVE_DIR)) {
+            if (!entry.is_regular_file()) continue;
+            std::string fname = entry.path().filename().string();
+            if (!extractDateFromFilename(fname).empty()) {
+                files.push_back(entry.path());
+            }
+        }
+        // ファイル名（日付）昇順で処理し、同日があれば後勝ち
+        std::sort(files.begin(), files.end());
+
+        for (const auto& path : files) {
+            std::string file_date = extractDateFromFilename(path.filename().string());
+            auto recs = loadRecordsFromFile(path.string(), file_date);
+            for (const auto& r : recs) {
+                merged[r.first] = r.second;
+            }
+        }
+    }
+
+    std::vector<std::pair<std::string, int>> records(merged.begin(), merged.end());
+    std::sort(records.begin(), records.end());
+    saveRecords(records);
+
+    if (!quiet) {
+        std::cout << ARCHIVE_DIR << " を統合し、" << DATA_FILE
+                  << " を更新しました（" << records.size() << " 件）。\n";
     }
 }
 
@@ -65,9 +255,7 @@ void addSteps(int steps) {
         records.emplace_back(today, steps);
     }
 
-    // 日付でソート
     std::sort(records.begin(), records.end());
-
     saveRecords(records);
     std::cout << today << " の歩数を " << steps << " 歩で記録しました。\n";
 }
@@ -126,6 +314,7 @@ void showStats() {
 void showHelp() {
     std::cout << "使い方:\n"
               << "  ./step_counter <歩数>     今日の歩数を記録（同じ日は上書き）\n"
+              << "  ./step_counter sync       archive/steps_YYYY-MM-DD.txt を steps.txt に統合\n"
               << "  ./step_counter today      今日の記録を表示\n"
               << "  ./step_counter list       全記録を表示\n"
               << "  ./step_counter stats      統計を表示\n"
@@ -142,14 +331,18 @@ int main(int argc, char* argv[]) {
 
     if (cmd == "help" || cmd == "-h" || cmd == "--help") {
         showHelp();
+    } else if (cmd == "sync") {
+        syncArchive(false);
     } else if (cmd == "today") {
+        syncArchive(true);
         showToday();
     } else if (cmd == "list") {
+        syncArchive(true);
         showAll();
     } else if (cmd == "stats") {
+        syncArchive(true);
         showStats();
     } else {
-        // 数字として解釈して歩数を記録
         try {
             int steps = std::stoi(cmd);
             if (steps < 0) {
